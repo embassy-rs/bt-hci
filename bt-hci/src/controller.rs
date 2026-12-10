@@ -11,7 +11,7 @@ use bt_hci_transport::ReadHciError;
 use cmd::controller_baseband::Reset;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::signal::Signal;
-use embassy_sync::waitqueue::AtomicWaker;
+use embassy_sync::waitqueue::MultiWakerRegistration;
 use embedded_io::ErrorType;
 use futures_intrusive::sync::LocalSemaphore;
 
@@ -314,7 +314,7 @@ struct ControllerState<const SLOTS: usize> {
     permits: LocalSemaphore,
     slots: RefCell<[CommandSlot; SLOTS]>,
     signals: [Signal<NoopRawMutex, CommandResponse>; SLOTS],
-    waker: AtomicWaker,
+    waiters: RefCell<MultiWakerRegistration<4>>,
 }
 
 struct CommandResponse {
@@ -343,7 +343,7 @@ impl<const SLOTS: usize> ControllerState<SLOTS> {
             permits: LocalSemaphore::new(true, 1),
             slots: RefCell::new([Self::EMPTY_SLOT; SLOTS]),
             signals: [Self::EMPTY_SIGNAL; SLOTS],
-            waker: AtomicWaker::new(),
+            waiters: RefCell::new(MultiWakerRegistration::new()),
         }
     }
 
@@ -382,8 +382,8 @@ impl<const SLOTS: usize> ControllerState<SLOTS> {
     }
 
     fn release_slot(&self, idx: usize) {
-        let mut slots = self.slots.borrow_mut();
-        slots[idx] = CommandSlot::Empty;
+        self.slots.borrow_mut()[idx] = CommandSlot::Empty;
+        self.waiters.borrow_mut().wake();
     }
 
     async fn acquire(&self, op: cmd::Opcode, event: *mut [u8]) -> (&Signal<NoopRawMutex, CommandResponse>, usize) {
@@ -393,7 +393,7 @@ impl<const SLOTS: usize> ControllerState<SLOTS> {
         poll_fn(|cx| match self.acquire_slot(op, event) {
             Some(ret) => Poll::Ready(ret),
             None => {
-                self.waker.register(cx.waker());
+                self.waiters.borrow_mut().register(cx.waker());
                 Poll::Pending
             }
         })
@@ -516,5 +516,33 @@ mod tests {
         let mut buf = c.alloc_buf().unwrap();
         let pkt = c.read(&mut buf).await;
         assert!(pkt.is_ok());
+    }
+
+    #[test]
+    fn release_slot_wakes_waiting_acquire() {
+        use core::pin::pin;
+        use core::task::Context;
+
+        use futures_test::task::new_count_waker;
+
+        use crate::cmd::le::{LeSetAdvEnable, LeSetScanEnable};
+        use crate::cmd::Cmd;
+
+        let state: ControllerState<1> = ControllerState::new();
+        let (waker, count) = new_count_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let Poll::Ready((_, idx)) = pin!(state.acquire(LeSetScanEnable::OPCODE, &mut [])).poll(&mut cx) else {
+            panic!("the first command did not get the slot");
+        };
+        // A permit for the second command, so that it waits for the slot only.
+        state.permits.release(1);
+
+        let mut second = pin!(state.acquire(LeSetAdvEnable::OPCODE, &mut []));
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+
+        state.release_slot(idx);
+        assert_eq!(count.get(), 1);
+        assert!(second.as_mut().poll(&mut cx).is_ready());
     }
 }
