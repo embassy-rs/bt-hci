@@ -22,7 +22,7 @@ defmt = [
 
 [dependencies]
 bt-hci-transport = { version = "0.1.0", path = "../bt-hci-transport" }
-embassy-sync = ">=0.7, <0.9"
+embassy-sync = ">=0.7, <0.10"
 embedded-io = "0.7.1"
 embedded-io-async = "0.7.0"
 
